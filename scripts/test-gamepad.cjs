@@ -48,7 +48,7 @@ function page(host, gamepadApi = host !== 'linux') {
     buttons: Array.from({ length: 17 }, (_, i) => ({ pressed: pressed.includes(i) })),
   });
   return {
-    events, custom, invoked, document,
+    events, custom, invoked, document, window,
     set: (...p) => { pads.length = 0; pads.push(...p); },
     pad,
     // Advance time and poll once (16 ms, like the real interval).
@@ -179,6 +179,50 @@ function page(host, gamepadApi = host !== 'linux') {
   p.tick();
   assert.deepEqual(focused, ['Enter', 'Enter']);
   assert.deepEqual(p.events, []);
+}
+{
+  // Background (macOS): a pad used while another app is in front does nothing here.
+  const p = page('macos');
+  let focused = false;
+  p.window.__pakeHasFocus = () => focused;
+  p.set(p.pad([13]));                     // D-pad down, held in the other app
+  for (let i = 0; i < 70; i++) p.tick();  // ~1.1 s: no press, no auto-repeat
+  p.set(p.pad([0, 12], [0.9, 0]));        // A, D-pad up, stick right
+  for (let i = 0; i < 30; i++) p.tick();
+  assert.deepEqual(p.taps(), [], 'nothing is dispatched in the background');
+  // The app comes forward with the inputs still down: they stay silent until released.
+  focused = true;
+  for (let i = 0; i < 70; i++) p.tick();
+  assert.deepEqual(p.taps(), [], 'inputs held from the background never fire or repeat');
+  p.set(p.pad([0, 12, 14], [0.9, 0]));    // D-pad left, pressed now that the app is in front
+  p.tick();
+  assert.deepEqual(p.taps(), ['ArrowLeft']);
+  p.set(p.pad([])); p.tick();
+  p.set(p.pad([12])); p.tick(100);        // released and pressed again: back to normal
+  assert.deepEqual(p.taps(), ['ArrowLeft', 'ArrowUp']);
+  // Back to the background while held: auto-repeat stops at once.
+  focused = false;
+  for (let i = 0; i < 70; i++) p.tick();
+  assert.deepEqual(p.taps(), ['ArrowLeft', 'ArrowUp']);
+}
+{
+  // Released in the background, pressed after focus returns: fires normally.
+  const p = page('macos');
+  let focused = false;
+  p.window.__pakeHasFocus = () => focused;
+  p.set(p.pad([15])); p.tick();
+  p.set(p.pad([])); p.tick();
+  focused = true;
+  p.set(p.pad([15])); p.tick(100);
+  assert.deepEqual(p.taps(), ['ArrowRight']);
+}
+{
+  // The focus gate is macOS-only: Linux is gated natively (the window can be
+  // active while the page is not focused), so a blurred page keeps working there.
+  const p = page('linux');
+  p.window.__pakeHasFocus = () => false;
+  p.native(1 << 13); p.tick();
+  assert.deepEqual(p.taps(), ['ArrowDown']);
 }
 
 // --- Windows: state is forwarded to the native bridge ---

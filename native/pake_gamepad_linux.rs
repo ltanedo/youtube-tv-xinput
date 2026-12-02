@@ -11,6 +11,11 @@
 // auto-repeat, so nothing is injected at the OS level and nothing can type
 // into other apps.
 //
+// evdev delivers pad input whatever window is focused, so the pad is reported
+// as neutral while the YouTube window is not: a controller used in another app
+// or game does nothing here. An input that is held when the window regains
+// focus stays neutral until every button and the stick have been released.
+//
 // State is sent on every change and, while any input is held, re-sent every
 // 100 ms as a heartbeat; the page drops state older than 300 ms so a stalled
 // bridge never leaves a key held.
@@ -135,6 +140,22 @@ fn axis_bits(left_trigger: f32, right_trigger: f32, hat_x: f32, hat_y: f32) -> u
     bits
 }
 
+/// Hides input that belongs to another app. `gated` is carried between polls:
+/// it is set when input arrives while the window is unfocused and cleared only
+/// once the pad is back to neutral, so a press that started in the background
+/// never reaches the page. `focused` is only queried while input is held.
+fn gate(pad: PadState, gated: &mut bool, focused: impl FnOnce() -> bool) -> PadState {
+    if !pad.active() {
+        *gated = false;
+        return pad;
+    }
+    if *gated || !focused() {
+        *gated = true;
+        return PadState::default();
+    }
+    pad
+}
+
 /// Whether `pad` must be sent now: on change, or as a heartbeat while held.
 fn should_send(pad: &PadState, last: &PadState, since_last_send: Duration) -> bool {
     pad != last || (pad.active() && since_last_send >= HEARTBEAT)
@@ -157,6 +178,7 @@ pub fn start(window: &WebviewWindow) {
             };
             let mut last = PadState::default();
             let mut last_sent = Instant::now();
+            let mut gated = false;
             loop {
                 // Draining the event queue is what updates the cached pad state.
                 while gilrs.next_event().is_some() {}
@@ -167,6 +189,8 @@ pub fn start(window: &WebviewWindow) {
                         pad.merge(buttons, x, y);
                     }
                 }
+                // Unknown focus state counts as focused, so a failed query never disables the pad.
+                let pad = gate(pad, &mut gated, || window.is_focused().unwrap_or(true));
                 let now = Instant::now();
                 if should_send(&pad, &last, now.saturating_duration_since(last_sent)) {
                     last = pad;
@@ -228,6 +252,27 @@ mod tests {
         assert!(should_send(&held, &held, Duration::from_millis(100)), "held: heartbeat");
         assert!(should_send(&tilted, &tilted, Duration::from_millis(100)), "stick counts as held");
         assert!(!should_send(&idle, &idle, Duration::from_secs(5)), "idle never heartbeats");
+    }
+
+    #[test]
+    fn input_is_hidden_while_the_window_is_unfocused() {
+        let idle = PadState::default();
+        let down = PadState { buttons: D_DOWN, x: 0.0, y: 0.0 };
+        let mut gated = false;
+        // Focused: passes through. Idle never asks for the focus state.
+        assert_eq!(gate(down, &mut gated, || true), down);
+        assert_eq!(gate(idle, &mut gated, || panic!("focus queried while idle")), idle);
+        // D-pad pressed in another app: neutral, also on the frames after focus returns.
+        assert_eq!(gate(down, &mut gated, || false), idle);
+        assert_eq!(gate(down, &mut gated, || true), idle);
+        assert_eq!(gate(PadState { buttons: D_DOWN | D_LEFT, x: 0.9, y: 0.0 }, &mut gated, || true), idle);
+        // Released, then pressed with the window focused: works again.
+        assert_eq!(gate(idle, &mut gated, || true), idle);
+        assert_eq!(gate(down, &mut gated, || true), down);
+        // Stick drift below the heartbeat threshold is not input.
+        let drift = PadState { buttons: 0, x: 0.1, y: -0.2 };
+        assert_eq!(gate(drift, &mut gated, || false), drift);
+        assert!(!gated);
     }
 
     #[test]

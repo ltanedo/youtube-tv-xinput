@@ -21,6 +21,11 @@
 //   WebKit in use does expose it, both sources are merged so a pad seen by
 //   both never fires twice.
 //
+// The pad only drives the app while it is in front. Windows and Linux decide
+// that natively (foreground window / window focus); on macOS this script asks
+// tv-background-play.js for the real focus state. An input that is already
+// held when the app comes forward stays silent until it is released.
+//
 // prepare.cjs injects `window.__pakeHost` ("windows" | "macos" | "linux") just
 // before this script.
 (() => {
@@ -70,9 +75,11 @@
 
   // Edge/repeat tracker for one digital input (button or stick direction).
   class Digital {
-    constructor() { this.held = false; this.pressedAt = -Infinity; this.repeatedAt = 0; }
+    constructor() { this.held = false; this.muted = false; this.pressedAt = -Infinity; this.repeatedAt = 0; }
     update(active, repeat, now) {
-      if (!active) { this.held = false; return false; }
+      if (!active) { this.held = false; this.muted = false; return false; }
+      // Pressed while the app was in the background: silent until released.
+      if (this.muted) return false;
       if (!this.held) {
         // Debounce chattering contacts without swallowing deliberate double taps.
         if (now - this.pressedAt < PRESS_COOLDOWN) return false;
@@ -85,6 +92,9 @@
       }
       return false;
     }
+    // Background frame: nothing fires, and an input that is down now stays
+    // silent (no press, no repeat) until it has been released.
+    mute(active) { this.held = false; this.muted = active; }
   }
   const trackers = { buttons: MAPPINGS.map(() => new Digital()), axes: AXES.map(() => [new Digital(), new Digital()]) };
 
@@ -115,6 +125,18 @@
       if (down.update(value < -AXIS_THRESHOLD, true, now)) tap(negative);
     });
   };
+
+  // The app is in the background: dispatch nothing and mute what is held.
+  const muteHeld = (buttons, x, y) => {
+    MAPPINGS.forEach(([bit], index) => trackers.buttons[index].mute((buttons & (1 << bit)) !== 0));
+    [x, y].forEach((value, index) => {
+      trackers.axes[index][0].mute(value > AXIS_THRESHOLD);
+      trackers.axes[index][1].mute(value < -AXIS_THRESHOLD);
+    });
+  };
+  // macOS has no native side to ask. Linux is gated in pake_gamepad.rs instead:
+  // there the window can be active while the page itself is not focused.
+  const inFront = () => window.__pakeHost !== "macos" || window.__pakeHasFocus?.() !== false;
 
   // --- Native bridge (Windows) ---
   let last = "";
@@ -167,8 +189,9 @@
       if (Math.abs(ay) > Math.abs(y)) y = -ay; // Gamepad API is +down; the mapping uses +up
     }
     buttons >>>= 0;
-    if (IN_PAGE_KEYS) synthesize(buttons, x, y, now);
-    else forward(buttons, x, y, now);
+    if (!IN_PAGE_KEYS) forward(buttons, x, y, now);
+    else if (inFront()) synthesize(buttons, x, y, now);
+    else muteHeld(buttons, x, y);
   };
   setInterval(poll, 16);
 })();
