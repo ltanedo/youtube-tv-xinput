@@ -250,14 +250,18 @@ scripts/build.cjs  ──►  scripts/prepare.cjs  ──►  node_modules/pake-
   state older than 300 ms is ignored, so a reload can't leave a key held. Keys
   are still synthesized natively with `SendInput`, gated on YouTubeTV being in
   the foreground. D-pad and stick directions
-  repeat after 350 ms at ~9 Hz; buttons fire once per press. State is dropped
-  when the window loses focus or a pad disconnects so nothing fires on return.
+  repeat after 350 ms at ~9 Hz; buttons fire once per press. While the app is
+  in the background nothing is sent, and an input that is still held when it
+  comes forward stays silent until it is released. macOS and Linux follow the
+  same rule: the page only synthesizes keys while the window is focused (on
+  Linux the native reader reports a neutral pad otherwise).
 - Focus is handled for controller-only use: Pake's reveal is patched to bring
   the window to the foreground and move keyboard focus into the WebView2; the
   bridge re-focuses the WebView2 whenever the app gains the foreground; and a
-  controller press while the app is *not* foreground activates it during the
+  button press while the app is *not* foreground activates it during the
   first 45 s after launch or whenever the Windows shell (desktop, taskbar,
-  Start) is in front. It never takes focus from another app or game.
+  Start) is in front. The D-pad and left stick never do: they navigate whatever
+  is in front. It never takes focus from another app or game.
 - Background playback: `native/tv-background-play.js` pins `document.hidden` /
   `visibilityState` to visible and swallows `visibilitychange` and window
   `blur` before page listeners see them. On Windows, WebView2 is additionally

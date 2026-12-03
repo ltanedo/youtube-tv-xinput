@@ -16,6 +16,17 @@
     define(target, "webkitHidden", false);
     define(target, "webkitVisibilityState", "visible");
   }
+  // The page is told it always has focus; the controller script (tv-gamepad.js)
+  // needs the truth, so that a pad used in another app does nothing here. The
+  // app counts as in the background only when a window blur was seen and the
+  // real document.hasFocus() agrees, so a missed event cannot disable the pad.
+  const realHasFocus = Document.prototype.hasFocus;
+  let blurred = false;
+  window.__pakeHasFocus = () => {
+    if (!blurred) return true;
+    try { return realHasFocus.call(document) !== false; } catch (_) { return true; }
+  };
+  window.addEventListener("focus", (event) => { if (event.target === window) blurred = false; }, true);
   try { Document.prototype.hasFocus = () => true; } catch (_) {}
 
   // Swallow the events the player reacts to, before any page listener sees them.
@@ -26,7 +37,7 @@
   }
   window.addEventListener("blur", (event) => {
     // Only window-level blur (focus leaving the app); element blur must still work.
-    if (event.target === window) swallow(event);
+    if (event.target === window) { blurred = true; swallow(event); }
   }, true);
   window.addEventListener("pagehide", (event) => {
     // Chromium can fire pagehide when a window is hidden; a real navigation is not persisted.

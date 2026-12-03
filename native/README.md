@@ -122,8 +122,12 @@ slots 0–3 every 16 ms and merges in the state the page reports through the
 thresholded at 50 %) is tracked by a small edge/repeat state machine: one key
 tap on press, 80 ms debounce, and for navigation inputs a 350 ms repeat delay
 followed by 110 ms repeats. Key taps are synthesized with `SendInput`, but only
-while `GetForegroundWindow()` is the app window; on focus loss or disconnect the
-held state is cleared so nothing fires when focus returns.
+while `GetForegroundWindow()` is the app window. In the background nothing is
+sent, the D-pad and left stick never wake the window (other buttons still do,
+with the shell in front or during the startup grace period), and an input that
+is held when the app comes forward is muted until it is released. macOS
+(`window.__pakeHasFocus` from `tv-background-play.js`) and Linux (the native
+reader reports a neutral pad while the window is unfocused) apply the same rule.
 
 On macOS, `tv-gamepad.js` runs the same mapping and state machine in the page
 and dispatches `keydown`/`keyup` `KeyboardEvent`s (key, code and legacy

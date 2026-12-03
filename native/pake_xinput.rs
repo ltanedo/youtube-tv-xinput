@@ -20,6 +20,11 @@
 // the window during the startup grace period or when the Windows shell
 // (desktop, taskbar, Start) is in front. It never steals from another app.
 //
+// While the app is in the background the pad belongs to whatever is in front:
+// no key is sent, the D-pad and left stick never wake the window (the shell is
+// navigated with them), and an input that is already held when the app comes
+// forward stays silent until it is released.
+//
 // Set YTTV_XINPUT_DEBUG=1 to append a trace to %APPDATA%\YouTubeTV\xinput.log.
 use std::{io::Write, sync::Mutex, thread, time::{Duration, Instant}};
 use tauri::WebviewWindow;
@@ -49,6 +54,10 @@ const REPEAT_RATE: Duration = Duration::from_millis(110);
 // app is in front (e.g. the launcher that started us).
 const STARTUP_WAKE_GRACE: Duration = Duration::from_secs(45);
 const WAKE_RETRY: Duration = Duration::from_millis(750);
+// After the app gains the foreground, inputs keep being treated as "held from
+// the background" for this long: the two sources report a held button a few
+// frames apart (the page heartbeat is 100 ms).
+const FOCUS_SETTLE: Duration = Duration::from_millis(250);
 const MAX_CONTROLLERS: u32 = 4;
 // Page-reported pad state. The page sends a heartbeat every 100 ms while input
 // is held; older state is ignored so a reload or a closed page can never leave
@@ -74,6 +83,7 @@ const BTN_A: u16 = 0x1000;
 const BTN_B: u16 = 0x2000;
 const BTN_X: u16 = 0x4000;
 const BTN_Y: u16 = 0x8000;
+const DIRECTIONS: u16 = D_UP | D_DOWN | D_LEFT | D_RIGHT;
 
 #[derive(Clone, Copy)]
 struct KeyMapping { flag: u16, vk: VIRTUAL_KEY, repeat: bool }
@@ -160,9 +170,11 @@ impl PadState {
             | if pad.bRightTrigger > 127 { R_TRIGGER } else { 0 };
         self.merge(pad.wButtons.0 | triggers, pad.sThumbLX as f32 / 32768.0, pad.sThumbLY as f32 / 32768.0);
     }
-    /// Any button or stick deflection: used only to decide whether to wake the window.
-    fn active(&self) -> bool {
-        self.buttons != 0 || self.x.abs() > AXIS_THRESHOLD || self.y.abs() > AXIS_THRESHOLD
+    /// Whether this state may bring a background window forward: any button
+    /// except the D-pad. Directions (D-pad, left stick) navigate whatever is in
+    /// front, the gamepad-driven Windows shell included, so they never wake.
+    fn wakes(&self) -> bool {
+        self.buttons & !DIRECTIONS != 0
     }
 }
 
@@ -254,13 +266,15 @@ impl Log {
 
 /// Edge/repeat tracker for one digital input (button or stick direction).
 #[derive(Clone, Copy)]
-struct Digital { held: bool, pressed_at: Instant, repeated_at: Instant }
+struct Digital { held: bool, muted: bool, pressed_at: Instant, repeated_at: Instant }
 
 impl Digital {
-    fn new() -> Self { let now = Instant::now(); Self { held: false, pressed_at: now, repeated_at: now } }
+    fn new() -> Self { let now = Instant::now(); Self { held: false, muted: false, pressed_at: now, repeated_at: now } }
 
     fn update(&mut self, active: bool, repeat: bool, now: Instant) -> bool {
-        if !active { self.held = false; return false; }
+        if !active { self.held = false; self.muted = false; return false; }
+        // Pressed while the app was in the background: silent until released.
+        if self.muted { return false; }
         if !self.held {
             // Debounce chattering contacts without swallowing deliberate double taps.
             if now.duration_since(self.pressed_at) < PRESS_COOLDOWN { return false; }
@@ -273,6 +287,10 @@ impl Digital {
         }
         false
     }
+
+    /// Background frame: nothing fires, and an input that is down now stays
+    /// silent (no press, no repeat) until it has been released.
+    fn mute(&mut self, active: bool) { self.held = false; self.muted = active; }
 }
 
 /// Edge/repeat state for the merged pad; returns the keys to tap this frame.
@@ -293,8 +311,17 @@ impl Controller {
         keys
     }
 
-    fn release_all(&mut self) {
-        for digital in self.buttons.iter_mut().chain(self.axes.iter_mut().flatten()) { digital.held = false; }
+    /// The app is not (or only just) in the foreground: send nothing and mute
+    /// every input that is currently down, so a D-pad direction or button held
+    /// in another app does not act here when focus arrives.
+    fn mute_held(&mut self, pad: &PadState) {
+        for (map, digital) in MAPPINGS.iter().zip(self.buttons.iter_mut()) {
+            digital.mute(pad.buttons & map.flag != 0);
+        }
+        for (tracker, value) in self.axes.iter_mut().zip([pad.x, pad.y]) {
+            tracker[0].mute(value > AXIS_THRESHOLD);
+            tracker[1].mute(value < -AXIS_THRESHOLD);
+        }
     }
 }
 
@@ -316,6 +343,7 @@ pub fn start(window: &WebviewWindow) {
         let mut page_live = false;
         let mut was_foreground = Foreground::Other;
         let mut last_wake = started - WAKE_RETRY;
+        let mut focused_at = started;
         loop {
             let now = Instant::now();
             let fg = foreground(hwnd);
@@ -323,7 +351,7 @@ pub fn start(window: &WebviewWindow) {
                 log.line(&format!("foreground={fg:?} fg=0x{:X}", unsafe { GetForegroundWindow() }.0 as isize));
                 // Gained the foreground (launch, alt-tab back, wake): make sure the
                 // page, not the bare Tauri window, receives our key taps.
-                if fg == Foreground::Ours { focus_webview(&window); }
+                if fg == Foreground::Ours { focus_webview(&window); focused_at = now; }
                 was_foreground = fg;
             }
 
@@ -345,14 +373,17 @@ pub fn start(window: &WebviewWindow) {
             }
             if let Some(state) = page { pad.merge(state.buttons, state.x, state.y); }
 
-            if fg == Foreground::Ours {
+            if fg == Foreground::Ours && now.duration_since(focused_at) >= FOCUS_SETTLE {
                 for vk in controller.poll(&pad, now) { tap_key(vk, &mut log); }
             } else {
-                // Unfocused: forget held state so nothing fires on return, and let a
-                // press bring the app forward when nothing else is using the pad.
-                controller.release_all();
-                let may_wake = fg == Foreground::Shell || now.duration_since(started) < STARTUP_WAKE_GRACE;
-                if may_wake && pad.active() && now.duration_since(last_wake) >= WAKE_RETRY {
+                // Background (or focus only just arrived): send nothing, and mute what
+                // is held so it cannot fire or auto-repeat once the app is in front.
+                controller.mute_held(&pad);
+                // A button press (never the D-pad or stick) may bring the app forward
+                // when nothing else is using the pad.
+                let may_wake = fg != Foreground::Ours
+                    && (fg == Foreground::Shell || now.duration_since(started) < STARTUP_WAKE_GRACE);
+                if may_wake && pad.wakes() && now.duration_since(last_wake) >= WAKE_RETRY {
                     log.line(&format!("wake: activating window (foreground={fg:?})"));
                     activate(&window);
                     last_wake = now;
@@ -460,7 +491,6 @@ mod tests {
         pad.merge(BTN_A | D_DOWN, -0.8, 0.1);
         assert_eq!(pad.buttons, BTN_A | D_DOWN);
         assert_eq!((pad.x, pad.y), (-0.8, -0.2));
-        assert!(pad.active());
 
         // The same A press seen by both sources produces a single Enter.
         let mut controller = Controller::new();
@@ -468,7 +498,52 @@ mod tests {
         let keys = controller.poll(&PadState { buttons: BTN_A, x: 0.0, y: 0.0 }, t0);
         assert_eq!(keys.iter().filter(|vk| **vk == VK_RETURN).count(), 1);
         assert!(controller.poll(&PadState { buttons: BTN_A, x: 0.0, y: 0.0 }, t0 + Duration::from_millis(16)).is_empty());
-        assert!(!PadState::default().active());
+    }
+
+    #[test]
+    fn directions_never_wake_a_background_window() {
+        assert!(!PadState::default().wakes());
+        for flag in [D_UP, D_DOWN, D_LEFT, D_RIGHT, DIRECTIONS] {
+            assert!(!PadState { buttons: flag, x: 0.0, y: 0.0 }.wakes(), "D-pad 0x{flag:04X}");
+        }
+        assert!(!PadState { buttons: 0, x: 1.0, y: -1.0 }.wakes(), "left stick");
+        assert!(!PadState { buttons: D_DOWN, x: 0.9, y: 0.0 }.wakes());
+        for flag in [BTN_A, BTN_B, BTN_X, BTN_Y, START, BACK, L_SHOULDER, R_TRIGGER] {
+            assert!(PadState { buttons: flag, x: 0.0, y: 0.0 }.wakes(), "button 0x{flag:04X}");
+            assert!(PadState { buttons: flag | D_UP, x: 0.0, y: 0.0 }.wakes());
+        }
+    }
+
+    #[test]
+    fn inputs_held_in_the_background_stay_silent_until_released() {
+        let mut controller = Controller::new();
+        let t0 = Instant::now() + PRESS_COOLDOWN;
+        let held = PadState { buttons: D_DOWN | BTN_A, x: 0.9, y: 0.0 };
+        // Background frames: D-pad down, A and stick-right are held in another app.
+        controller.mute_held(&held);
+        controller.mute_held(&held);
+        // The app comes forward with them still down: no press, and no auto-repeat
+        // however long they stay down.
+        for ms in [0u64, 16, 400, 1000, 5000] {
+            assert!(controller.poll(&held, t0 + Duration::from_millis(ms)).is_empty(), "held at {ms} ms");
+        }
+        // A different input pressed after focus arrived works straight away.
+        let more = PadState { buttons: held.buttons | D_UP, ..held };
+        assert_eq!(controller.poll(&more, t0 + Duration::from_millis(5016)), vec![VK_UP]);
+        // Released, then pressed again: back to normal, auto-repeat included.
+        assert!(controller.poll(&PadState::default(), t0 + Duration::from_millis(5100)).is_empty());
+        let t1 = t0 + Duration::from_millis(5300);
+        assert_eq!(controller.poll(&held, t1), vec![VK_DOWN, VK_RETURN, VK_RIGHT]);
+        assert_eq!(controller.poll(&held, t1 + REPEAT_DELAY), vec![VK_DOWN, VK_RIGHT]);
+    }
+
+    #[test]
+    fn idle_background_frames_do_not_mute_later_presses() {
+        let mut controller = Controller::new();
+        let t0 = Instant::now() + PRESS_COOLDOWN;
+        controller.mute_held(&PadState { buttons: D_LEFT, x: 0.0, y: 0.0 });
+        controller.mute_held(&PadState::default()); // released while still in the background
+        assert_eq!(controller.poll(&PadState { buttons: D_LEFT, x: 0.0, y: 0.0 }, t0), vec![VK_LEFT]);
     }
 
     #[test]
